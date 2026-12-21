@@ -184,7 +184,7 @@ canvas.globe{width:min(230px,32%);aspect-ratio:1;flex:none;filter:drop-shadow(0 
 </div>
 <dialog id="fDlg"><form id="fForm"><h3 id="fTitle"></h3><div id="fBody" class="stack"></div>
 <div class="row between"><button type="button" id="fDelete" class="loss">ลบ</button><div class="row"><button type="button" data-close>ยกเลิก</button><button class="main">บันทึก</button></div></div></form></dialog>
-<dialog id="lockDlg"><div class="stack"><h3>สมุดรายได้เสริม</h3><p id="lockText" class="soft"></p><p id="lockMsg" class="loss soft" role="alert"></p><button id="lockGo" class="main">ปลดล็อก</button></div></dialog>
+<dialog id="lockDlg"><div class="stack"><h3>สมุดรายได้เสริม</h3><p id="lockText" class="soft"></p><p id="lockMsg" class="loss soft" role="alert"></p><button id="lockGo" class="main">ปลดล็อก</button><div id="gBtn" style="display:flex;justify-content:center;min-height:40px" hidden></div></div></dialog>
 <div class="cursor-glow" id="glow"></div>
 <script>addEventListener('mousemove',e=>{const g=document.getElementById('glow');g.style.left=e.clientX+'px';g.style.top=e.clientY+'px'});</script>
 <script>
@@ -480,6 +480,18 @@ async function register(){const h=setupKey?{'x-setup-key':setupKey}:{},o=await p
   const k=await navigator.credentials.create({publicKey:{...op,challenge:unb64(op.challenge),user:{...op.user,id:unb64(op.user.id)},excludeCredentials:(op.excludeCredentials||[]).map(x=>({...x,id:unb64(x.id)}))}});
   const r=k.response,v=await post('/api/reg/verify',{cid:o.json.cid,name:deviceName(),response:{id:k.id,rawId:b64(k.rawId),type:k.type,authenticatorAttachment:k.authenticatorAttachment,clientExtensionResults:k.getClientExtensionResults(),response:{clientDataJSON:b64(r.clientDataJSON),attestationObject:b64(r.attestationObject),transports:r.getTransports?r.getTransports():[]}}},h);
   if(!v.ok)throw 'ลงทะเบียนไม่สำเร็จ'}
+/* Google Sign-In: the button is shown only when the server has a client ID configured */
+let gsi;
+const loadGsi=()=>gsi||(gsi=new Promise((ok,fail)=>{const s=el('script',{src:'https://accounts.google.com/gsi/client',async:true});
+  s.onload=ok;s.onerror=()=>{gsi=null;s.remove();fail()};document.head.append(s)}));
+async function showGoogle(clientId){const box=$('gBtn');
+  try{await loadGsi();const o=await post('/api/google/options');if(!o.ok)throw 0;
+    google.accounts.id.initialize({client_id:clientId,nonce:o.json.nonce,callback:async res=>{
+      const v=await post('/api/google/verify',{cid:o.json.cid,credential:res.credential});
+      if(v.ok){$('lockDlg').close();pull();return}
+      await showGoogle(clientId);$('lockMsg').textContent='เข้าสู่ระบบไม่ได้ บัญชี Google นี้อาจไม่ได้รับอนุญาต ลองอีกครั้ง'}});
+    box.replaceChildren();google.accounts.id.renderButton(box,{theme:'outline',size:'large',text:'signin_with',locale:'th'})}
+  catch(e){$('lockMsg').textContent='โหลดปุ่ม Google ไม่ได้'}}
 async function showLock(){const d=$('lockDlg'),s=await fetch('/api/session').then(r=>r.json()).catch(()=>({})),go=$('lockGo');
   const mode=!s.hasCreds?(setupKey?'reg':'none'):'auth';$('lockMsg').textContent='';
   $('lockText').textContent=mode==='reg'?'ยังไม่มี Passkey ลงทะเบียนบนเครื่องนี้เพื่อเริ่มใช้งาน':mode==='none'?'ยังไม่มี Passkey ต้องเปิดจากลิงก์ตั้งค่าก่อน':'ปลดล็อกด้วยลายนิ้วมือ, Face ID หรือรหัสเครื่อง';
@@ -488,6 +500,8 @@ async function showLock(){const d=$('lockDlg'),s=await fetch('/api/session').the
     try{if(mode==='reg')await register();else await unlock();setupKey='';d.close();pull()}
     catch(e){$('lockMsg').textContent=typeof e==='string'?e:'ไม่สำเร็จหรือถูกยกเลิก ลองอีกครั้ง'}
     go.disabled=false};
+  if(mode==='none'&&s.googleClientId)$('lockText').textContent='เข้าสู่ระบบด้วยบัญชี Google';
+  $('gBtn').hidden=!s.googleClientId;if(s.googleClientId)showGoogle(s.googleClientId);
   if(!d.open)d.showModal()}
 $('lockDlg').addEventListener('cancel',e=>e.preventDefault());
 $('addPk').onclick=async()=>{try{await register();say('เพิ่ม Passkey แล้ว')}catch(e){say(typeof e==='string'?e:'ไม่สำเร็จหรือถูกยกเลิก')}};

@@ -1,9 +1,10 @@
-// สมุดรายได้เสริม: ซิงก์ข้อมูลด้วย KV ปลดล็อกด้วย Passkey (WebAuthn) แล้วใช้ session cookie
+// สมุดรายได้เสริม: ซิงก์ข้อมูลด้วย KV ปลดล็อกด้วย Passkey (WebAuthn) หรือ Google แล้วใช้ session cookie
 // หน้าเว็บ (public/) เปิดได้ทุกคนแต่ไม่มีข้อมูล ส่วน /api/* ทั้งหมดอยู่หลังการล็อกอิน
 import {
   generateRegistrationOptions, verifyRegistrationResponse,
   generateAuthenticationOptions, verifyAuthenticationResponse,
 } from '@simplewebauthn/server';
+import { verifyGoogleToken, allowedEmails } from './google.js';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const SESSION_TTL = 30 * 24 * 3600;
@@ -53,9 +54,9 @@ async function startSession(env) {
   return `${COOKIE}=${t}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL}`;
 }
 
-async function saveChallenge(env, challenge, kind) {
+async function saveChallenge(env, challenge, kind, ttl = 120) {
   const cid = randomToken(16);
-  await env.KV.put('chal:' + cid, JSON.stringify({ challenge, kind }), { expirationTtl: 120 });
+  await env.KV.put('chal:' + cid, JSON.stringify({ challenge, kind }), { expirationTtl: ttl });
   return cid;
 }
 async function takeChallenge(env, cid, kind) { // ใช้ได้ครั้งเดียว
@@ -64,6 +65,9 @@ async function takeChallenge(env, cid, kind) { // ใช้ได้ครั้
   await env.KV.delete('chal:' + cid);
   return v && v.kind === kind ? v.challenge : null;
 }
+
+// เปิดใช้ Google login เมื่อตั้งค่าครบทั้งสองอย่างเท่านั้น
+const googleOn = (env) => !!env.GOOGLE_CLIENT_ID && allowedEmails(env).length > 0;
 
 // ---------- data ----------
 async function handleData(request, env) {
@@ -85,12 +89,15 @@ async function handleData(request, env) {
   return reply({ error: 'method not allowed' }, 405);
 }
 
-// ---------- passkeys ----------
+// ---------- auth ----------
 async function handleAuth(path, request, env, url) {
   const rpID = url.hostname, origin = url.origin, rpName = 'สมุดรายได้เสริม';
 
   if (path === '/api/session') {
-    return reply({ ok: await hasSession(request, env), hasCreds: (await getCreds(env)).length > 0 });
+    return reply({
+      ok: await hasSession(request, env), hasCreds: (await getCreds(env)).length > 0,
+      googleClientId: googleOn(env) ? env.GOOGLE_CLIENT_ID : null,
+    });
   }
   if (path === '/api/logout' && request.method === 'POST') {
     const t = cookieOf(request, COOKIE);
@@ -99,7 +106,19 @@ async function handleAuth(path, request, env, url) {
   }
   if (request.method !== 'POST') return reply({ error: 'method not allowed' }, 405);
 
-  // เข้าสู่ระบบ
+  // เข้าสู่ระบบด้วย Google: ออก nonce ใช้ครั้งเดียว แล้วตรวจ ID token ที่หน้าเว็บส่งกลับมา
+  if (path === '/api/google/options' && googleOn(env)) {
+    const nonce = randomToken();
+    return reply({ cid: await saveChallenge(env, nonce, 'google', 600), nonce });
+  }
+  if (path === '/api/google/verify' && googleOn(env)) {
+    const { cid, credential } = await request.json().catch(() => ({}));
+    const nonce = await takeChallenge(env, cid, 'google');
+    if (!nonce || !(await verifyGoogleToken(credential, env, nonce))) return reply({ error: 'denied' }, 401);
+    return reply({ ok: true }, 200, { 'set-cookie': await startSession(env) });
+  }
+
+  // เข้าสู่ระบบด้วย Passkey
   if (path === '/api/auth/options') {
     const creds = await getCreds(env);
     if (!creds.length) return reply({ error: 'no passkey' }, 409);
