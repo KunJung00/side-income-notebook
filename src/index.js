@@ -1,10 +1,9 @@
-// สมุดรายได้เสริม: ซิงก์ข้อมูลด้วย KV ปลดล็อกด้วย Passkey (WebAuthn) หรือ Google แล้วใช้ session cookie
+// สมุดรายได้เสริม: ซิงก์ข้อมูลด้วย KV ปลดล็อกด้วย Passkey (WebAuthn) หรืออีเมล+รหัสผ่าน แล้วใช้ session cookie
 // หน้าเว็บ (public/) เปิดได้ทุกคนแต่ไม่มีข้อมูล ส่วน /api/* ทั้งหมดอยู่หลังการล็อกอิน
 import {
   generateRegistrationOptions, verifyRegistrationResponse,
   generateAuthenticationOptions, verifyAuthenticationResponse,
 } from '@simplewebauthn/server';
-import { verifyGoogleToken, allowedEmails } from './google.js';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const SESSION_TTL = 30 * 24 * 3600;
@@ -54,9 +53,9 @@ async function startSession(env) {
   return `${COOKIE}=${t}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL}`;
 }
 
-async function saveChallenge(env, challenge, kind, ttl = 120) {
+async function saveChallenge(env, challenge, kind) {
   const cid = randomToken(16);
-  await env.KV.put('chal:' + cid, JSON.stringify({ challenge, kind }), { expirationTtl: ttl });
+  await env.KV.put('chal:' + cid, JSON.stringify({ challenge, kind }), { expirationTtl: 120 });
   return cid;
 }
 async function takeChallenge(env, cid, kind) { // ใช้ได้ครั้งเดียว
@@ -65,9 +64,6 @@ async function takeChallenge(env, cid, kind) { // ใช้ได้ครั้
   await env.KV.delete('chal:' + cid);
   return v && v.kind === kind ? v.challenge : null;
 }
-
-// เปิดใช้ Google login เมื่อตั้งค่าครบทั้งสองอย่างเท่านั้น
-const googleOn = (env) => !!env.GOOGLE_CLIENT_ID && allowedEmails(env).length > 0;
 
 // ---------- data ----------
 async function handleData(request, env) {
@@ -89,14 +85,59 @@ async function handleData(request, env) {
   return reply({ error: 'method not allowed' }, 405);
 }
 
-// ---------- auth ----------
+// ---------- email + password ----------
+const MIN_PASSWORD = 12;
+const normEmail = (s) => String(s || '').trim().toLowerCase();
+
+async function hashPassword(password, salt) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  // 100000 คือเพดานของ Workers
+  return toB64u(new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: fromB64u(salt), iterations: 100000 }, key, 256)));
+}
+
+async function endOtherSessions(request, env) {
+  const t = cookieOf(request, COOKIE);
+  const keep = t ? 'sess:' + (await sha256hex(t)) : '';
+  const { keys } = await env.KV.list({ prefix: 'sess:' });
+  await Promise.all(keys.filter((k) => k.name !== keep).map((k) => env.KV.delete(k.name)));
+}
+
+async function handlePassword(path, request, env) {
+  const { email, password } = (await request.json().catch(() => null)) || {};
+  const mail = normEmail(email);
+
+  if (path === '/api/password/login') {
+    // จำกัดจำนวนครั้งทั้งต่อ IP และรวมทุก IP กันเดารหัส
+    for (const key of ['ip:' + (request.headers.get('cf-connecting-ip') || ''), 'all']) {
+      if (!(await env.LOGIN_LIMIT.limit({ key })).success) return reply({ error: 'slow down' }, 429);
+    }
+    const rec = await env.KV.get('password', 'json');
+    if (!rec || typeof password !== 'string' || password.length > 200) return reply({ error: 'denied' }, 401);
+    const ok = await same(await hashPassword(password, rec.salt), rec.hash);
+    if (!ok || mail !== rec.email) return reply({ error: 'denied' }, 401);
+    return reply({ ok: true }, 200, { 'set-cookie': await startSession(env) });
+  }
+
+  // ตั้งหรือเปลี่ยนรหัสผ่าน: ต้องล็อกอินอยู่แล้วเท่านั้น
+  if (path === '/api/password/set') {
+    if (!(await hasSession(request, env))) return reply({ error: 'unauthorized' }, 401);
+    if (!/^[^\s@]+@[^\s@]+$/.test(mail) || typeof password !== 'string' || password.length < MIN_PASSWORD || password.length > 200) return reply({ error: 'bad input' }, 400);
+    const salt = randomToken(16);
+    await env.KV.put('password', JSON.stringify({ email: mail, salt, hash: await hashPassword(password, salt) }));
+    await endOtherSessions(request, env);
+    return reply({ ok: true });
+  }
+  return reply({ error: 'not found' }, 404);
+}
+
+// ---------- passkeys ----------
 async function handleAuth(path, request, env, url) {
   const rpID = url.hostname, origin = url.origin, rpName = 'สมุดรายได้เสริม';
 
   if (path === '/api/session') {
     return reply({
       ok: await hasSession(request, env), hasCreds: (await getCreds(env)).length > 0,
-      googleClientId: googleOn(env) ? env.GOOGLE_CLIENT_ID : null,
+      hasPassword: !!(await env.KV.get('password')),
     });
   }
   if (path === '/api/logout' && request.method === 'POST') {
@@ -106,17 +147,7 @@ async function handleAuth(path, request, env, url) {
   }
   if (request.method !== 'POST') return reply({ error: 'method not allowed' }, 405);
 
-  // เข้าสู่ระบบด้วย Google: ออก nonce ใช้ครั้งเดียว แล้วตรวจ ID token ที่หน้าเว็บส่งกลับมา
-  if (path === '/api/google/options' && googleOn(env)) {
-    const nonce = randomToken();
-    return reply({ cid: await saveChallenge(env, nonce, 'google', 600), nonce });
-  }
-  if (path === '/api/google/verify' && googleOn(env)) {
-    const { cid, credential } = await request.json().catch(() => ({}));
-    const nonce = await takeChallenge(env, cid, 'google');
-    if (!nonce || !(await verifyGoogleToken(credential, env, nonce))) return reply({ error: 'denied' }, 401);
-    return reply({ ok: true }, 200, { 'set-cookie': await startSession(env) });
-  }
+  if (path.startsWith('/api/password/')) return handlePassword(path, request, env);
 
   // เข้าสู่ระบบด้วย Passkey
   if (path === '/api/auth/options') {

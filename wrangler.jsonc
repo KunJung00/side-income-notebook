@@ -7,6 +7,8 @@
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
   },
+  // จำกัดการลองรหัสผ่าน 5 ครั้งต่อนาที
+  "ratelimits": [{ "name": "LOGIN_LIMIT", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } }],
   "kv_namespaces": [{ "binding": "KV", "id": "31051a09206d48998212ee1920c36468" }],
   // กุญแจลงทะเบียน passkey ตัวแรก (ใช้ได้เฉพาะตอนที่ยังไม่มี passkey เลย)
   "vars": { "SETUP_KEY": "64ZM90Gvixd7PFZuQ10oBVwpMCi3nskK" }
