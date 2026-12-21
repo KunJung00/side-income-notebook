@@ -1,0 +1,13 @@
+{
+  "name": "side-income-notebook",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "kv_namespaces": [{ "binding": "KV", "id": "31051a09206d48998212ee1920c36468" }],
+  // กุญแจลงทะเบียน passkey ตัวแรก (ใช้ได้เฉพาะตอนที่ยังไม่มี passkey เลย)
+  "vars": { "SETUP_KEY": "64ZM90Gvixd7PFZuQ10oBVwpMCi3nskK" }
+}
